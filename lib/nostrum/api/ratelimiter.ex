@@ -996,7 +996,21 @@ defmodule Nostrum.Api.Ratelimiter do
     :keep_state_and_data
   end
 
-  def connected(:info, {:gun_down, conn, _, reason, killed_streams}, %{
+  def connected(:info, {:gun_error, _conn, stream, reason}, _data) do
+    Logger.warning(
+      "Ignoring gun_error for unknown stream #{inspect(stream)}: #{inspect(reason)}"
+    )
+
+    :keep_state_and_data
+  end
+
+  def connected(:info, {:gun_error, _conn, reason}, _data) do
+    Logger.warning("Connection error on ratelimiter: #{inspect(reason)}")
+    :keep_state_and_data
+  end
+
+  def connected(:info, {:gun_down, conn, _, reason, _killed_streams}, %{
+        conn: conn,
         running: running,
         config: config,
         outstanding: outstanding
@@ -1013,22 +1027,22 @@ defmodule Nostrum.Api.Ratelimiter do
     )
 
     # Streams that we previously received `:gun_error` notifications for have
-    # been requeued already, and we won't find them in the `running` list.
-    # Respond to any client whose request we won't retry.
-    # Note that if other code than the `:gun_error` clause for a closed stream
-    # removes the request from the `running` map _and does not requeue it on
-    # its own terms_, a client may hang indefinitely.
+    # been requeued already, and we won't find them in the `running` map.
+    # Requeue all remaining `running` requests (not only `killed_streams`),
+    # because `:gun` sends `killed_streams == []` when `Transport:send` fails
+    # before registering the stream; skipping them wedges `{:initial, _}` buckets.
     replies =
-      killed_streams
-      |> Stream.map(&Map.get(running, &1))
-      |> Stream.reject(&is_nil/1)
-      |> Enum.map(fn {_bucket, request, client} ->
+      Enum.map(running, fn {_stream, {_bucket, request, client}} ->
         log_abnormal_close(request, client, reason)
         {:next_event, :internal, {:requeue, {request, client}, :abnormal_close}}
       end)
 
     new_data = %{empty_state(config) | outstanding: outstanding}
     {:next_state, :disconnected, new_data, replies}
+  end
+
+  def connected(:info, {:gun_down, _old_conn, _, _reason, _killed_streams}, _data) do
+    :keep_state_and_data
   end
 
   def global_limit(:state_timeout, next, data) do
@@ -1089,7 +1103,11 @@ defmodule Nostrum.Api.Ratelimiter do
       # lifecycle fully on its own.
       retry: 0,
       tls_handshake_timeout: :timer.seconds(5),
-      tls_opts: Constants.gun_tls_opts()
+      tls_opts: Constants.gun_tls_opts(),
+      http2_opts: %{
+        keepalive: :timer.seconds(30),
+        keepalive_tolerance: 2
+      }
     }
 
     if Util.get_config(config, :force_http1, false) do
@@ -1184,10 +1202,10 @@ defmodule Nostrum.Api.Ratelimiter do
   defp requeue_after_for_reason(:hit_429), do: @retry_429s_after
   defp requeue_after_for_reason(:abnormal_close), do: @retry_abnormal_close_after
 
-  @spec log_abnormal_close(request(), :gen_statem.from(), gun_reason :: atom()) :: term()
+  @spec log_abnormal_close(request(), :gen_statem.from(), gun_reason :: term()) :: term()
   defp log_abnormal_close(request, from, reason) do
     Logger.warning(
-      "Request to #{inspect(request.route)} queued by #{inspect(from)} was closed abnormally with reason #{reason}, requeueing"
+      "Request to #{inspect(request.route)} queued by #{inspect(from)} was closed abnormally with reason #{inspect(reason)}, requeueing"
     )
   end
 

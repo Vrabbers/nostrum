@@ -294,6 +294,35 @@ defmodule Nostrum.Api.RatelimiterTest do
       # => Run another request - it should go through
       run_request!(ratelimiter, "slowpoke", duration: :timer.seconds(0))
     end
+
+    test "retry requests when gun_down reports empty killed_streams", %{ratelimiter: ratelimiter} do
+      request = build_request("slowpoke", duration: :timer.seconds(1))
+      req_id = :gen_statem.send_request(ratelimiter, {:queue, request})
+      {:ok, %{conn: conn}} = spin_until_connected(ratelimiter)
+
+      send(ratelimiter, {:gun_down, conn, :http2, :closed, []})
+
+      {:reply, reply} = :gen_statem.wait_response(req_id, @request_timeout)
+      assert {:ok, body} = reply
+      assert %{"request" => "received"} = Jason.decode!(body)
+
+      # Subsequent request on the same bucket must not hang behind `:initial`.
+      run_request!(ratelimiter, "slowpoke", duration: :timer.seconds(0))
+    end
+
+    test "handle connection-level gun_error and tuple close reasons", %{ratelimiter: ratelimiter} do
+      request = build_request("slowpoke", duration: :timer.seconds(1))
+      req_id = :gen_statem.send_request(ratelimiter, {:queue, request})
+      {:ok, %{conn: conn, running: running}} = spin_until_connected(ratelimiter)
+      [{stream, _info}] = Map.to_list(running)
+
+      send(ratelimiter, {:gun_error, conn, {:no_error, :keepalive_timeout}})
+      send(ratelimiter, {:gun_error, conn, stream, {:closed, {:error, :closed}}})
+
+      {:reply, reply} = :gen_statem.wait_response(req_id, @request_timeout)
+      assert {:ok, body} = reply
+      assert %{"request" => "received"} = Jason.decode!(body)
+    end
   end
 
   describe "spurious gun errors" do
